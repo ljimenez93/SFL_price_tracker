@@ -1,0 +1,50 @@
+name: Update new asset prices
+
+on:
+  schedule:
+    # Times are UTC (GitHub Actions has no timezone setting).
+    # "0 13 * * *" = daily at 13:00 UTC (07:00 in Mexico City when CST).
+    # Format: minute hour day-of-month month day-of-week
+    - cron: "0 13 * * *"
+  # Lets you run it manually from the Actions tab ("Run workflow").
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Never run two updates at the same time (they would both append a row).
+concurrency:
+  group: new-assets-tracker
+  cancel-in-progress: false
+
+jobs:
+  update-prices:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # The service account JSON is stored as a GitHub secret and written to
+      # credentials.json only for the duration of this run.
+      - name: Write Google credentials file
+        env:
+          GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
+        run: printf '%s' "$GOOGLE_CREDENTIALS" > credentials.json
+
+      - name: Fetch prices and write to Google Sheets
+        env:
+          SFL_API_KEY: ${{ secrets.SFL_API_KEY }}
+          # Uncomment to record the "Date" column in local time instead of UTC:
+          # TZ: America/Mexico_City
+        run: python "New assets.py"
