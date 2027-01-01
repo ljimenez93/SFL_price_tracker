@@ -12,7 +12,7 @@ import time
 
 SFL_API_URL = "https://sfl.world/api/v1/prices"
 COMMUNITY_API_URL = "https://api.sunflower-land.com/community/data"
-SFL_API_KEY = os.environ.get("SFL_API_KEY", "")
+SFL_API_KEY = os.environ("SFL_API_KEY")
 
 SPREADSHEET_NAME = "SFL Price Tracker"
 WORKSHEET_NAME = "Prices"
