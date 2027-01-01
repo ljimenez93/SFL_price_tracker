@@ -1,54 +1,152 @@
 import gspread
 import requests
-from oauth2client.service_account import ServiceAccountCredentials
+from google.oauth2.service_account import Credentials
 from datetime import datetime, timezone
 import json
 import os
+import time
 
-# Load service account credentials from GitHub secret
-creds_json = os.environ.get("GOOGLE_SHEETS_CREDS")
+# ==========================================
+# CONFIG
+# ==========================================
+
+SFL_API_URL = "https://sfl.world/api/v1/prices"
+COMMUNITY_API_URL = "https://api.sunflower-land.com/community/data"
+SFL_API_KEY = os.environ.get("SFL_API_KEY", "")
+
+SPREADSHEET_NAME = "SFL Price Tracker"
+WORKSHEET_NAME = "Prices"
+
+# Extra assets not available in the sfl.world API.
+# Fetched one by one from the Sunflower Land community API.
+NEW_ASSETS = {
+    3084: "Green beetle",
+    3085: "Blue beetle",
+    3086: "Pink beetle",
+    3087: "Amber beetle",
+    3089: "Pig bristles",
+    3090: "Truffle",
+}
+
+# The community API has a 5-second cooldown between requests.
+REQUEST_DELAY_SECONDS = 10
+MAX_RETRIES = 3
+
+# ==========================================
+# GOOGLE SHEETS CONNECTION
+# ==========================================
+
+creds_json = os.environ["GOOGLE_SHEETS_CREDS"]
 creds_dict = json.loads(creds_json)
 
-# Authenticate with Google Sheets
-scope = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
-creds = ServiceAccountCredentials.from_json_keyfile_dict(creds_dict, scope)
+scope = [
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/drive",
+]
+creds = Credentials.from_service_account_info(creds_dict, scopes=scope)
 client = gspread.authorize(creds)
 
-# Open the Google Sheet
-sheet = client.open("SFL Price Tracker").worksheet("Prices")  # Adjust name as needed
+sheet = client.open(SPREADSHEET_NAME).worksheet(WORKSHEET_NAME)
 
-# Fetch API data
-url = "https://sfl.world/api/v1/prices"  # API URL
-response = requests.get(url)
+# ==========================================
+# FETCH SFL.WORLD P2P PRICES
+# ==========================================
+
+response = requests.get(SFL_API_URL, timeout=30)
+response.raise_for_status()
 data = response.json()
 
-# Extract UTC timestamp and format it
-timestamp = datetime.fromtimestamp(data["updatedAt"] / 1000, tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+p2p_prices = dict(data["data"]["p2p"])
 
-# Extract asset prices
-prices = data["data"]["p2p"]
-assets = list(prices.keys())
-values = list(prices.values())
+timestamp = datetime.fromtimestamp(
+    data["updatedAt"] / 1000, tz=timezone.utc
+).strftime("%Y-%m-%d %H:%M:%S")
 
-# Read existing headers (first row)
+# ==========================================
+# FETCH EXTRA ASSETS FROM COMMUNITY API
+# ==========================================
+
+
+def fetch_last_sale_price(item_id):
+    params = {
+        "type": "tradeable",
+        "collection": "collectibles",
+        "id": item_id,
+    }
+    headers = {"x-api-key": SFL_API_KEY}
+
+    for attempt in range(MAX_RETRIES + 1):
+        resp = requests.get(
+            COMMUNITY_API_URL,
+            params=params,
+            headers=headers,
+            timeout=30,
+        )
+
+        if resp.status_code == 429 and attempt < MAX_RETRIES:
+            retry_after = resp.headers.get("Retry-After")
+            if retry_after and retry_after.isdigit():
+                wait_seconds = int(retry_after)
+            else:
+                wait_seconds = REQUEST_DELAY_SECONDS * (attempt + 1)
+
+            print(
+                f"429 on ID {item_id}; retry {attempt + 1}/{MAX_RETRIES} "
+                f"in {wait_seconds}s..."
+            )
+            time.sleep(wait_seconds)
+            continue
+
+        resp.raise_for_status()
+        return resp.json()["data"]["floor"]
+
+    return None
+
+
+new_asset_prices = {}
+
+if SFL_API_KEY:
+    for index, (item_id, name) in enumerate(NEW_ASSETS.items()):
+        try:
+            price = fetch_last_sale_price(item_id)
+            new_asset_prices[name] = price
+            print(f"{name} (ID {item_id}): {price}")
+        except Exception as e:
+            print(f"Error fetching {name} (ID {item_id}): {e}")
+            new_asset_prices[name] = None
+
+        if index < len(NEW_ASSETS) - 1:
+            time.sleep(REQUEST_DELAY_SECONDS)
+else:
+    print("SFL_API_KEY is not set; skipping extra assets.")
+    new_asset_prices = {name: None for name in NEW_ASSETS.values()}
+
+# ==========================================
+# MERGE AND WRITE TO ONE SHEET
+# ==========================================
+
+# p2p prices first, followed by the extra assets
+prices = {**p2p_prices, **new_asset_prices}
+asset_names = list(prices.keys())
+
 header = sheet.row_values(1)
 
-# If first column is empty, set up headers
 if not header:
-    sheet.append_row(["Timestamp"] + assets)
+    header = ["Timestamp"] + asset_names
+    sheet.append_row(header)
 else:
-    # If new assets appear later, extend headers
-    for asset in assets:
+    # Add any new assets that appeared after the headers were created
+    for asset in asset_names:
         if asset not in header:
             header.append(asset)
             sheet.update_cell(1, len(header), asset)
 
-# Create full row with values in correct columns
 row = [timestamp]
 for asset in header[1:]:
-    value = prices.get(asset, "")
-    print(f"{asset}: {value}")
-    row.append(value)
+    value = prices.get(asset)
+    print(f"{asset}: {value if value is not None else ''}")
+    row.append("" if value is None else value)
 
-# Append row to sheet
-sheet.append_row(row)
+sheet.append_row(row, value_input_option="RAW")
+
+print("\nPrices logged successfully.")
