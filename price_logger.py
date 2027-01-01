@@ -97,6 +97,11 @@ def fetch_last_sale_price(item_id):
             time.sleep(wait_seconds)
             continue
 
+        if resp.status_code in (401, 403):
+            print(
+                f"::error::Community API rejected the request (HTTP {resp.status_code}). "
+                "Check that the SFL_API_KEY GitHub secret contains a valid API key."
+            )
         resp.raise_for_status()
         return resp.json()["data"]["floor"]
 
@@ -118,7 +123,10 @@ if SFL_API_KEY:
         if index < len(NEW_ASSETS) - 1:
             time.sleep(REQUEST_DELAY_SECONDS)
 else:
-    print("SFL_API_KEY is not set; skipping extra assets.")
+    print(
+        "::error::SFL_API_KEY is not set. Add it as a GitHub Actions secret "
+        "(Settings > Secrets and variables > Actions) so the extra assets can be fetched."
+    )
     new_asset_prices = {name: None for name in NEW_ASSETS.values()}
 
 # ==========================================
@@ -133,13 +141,18 @@ header = sheet.row_values(1)
 
 if not header:
     header = ["Timestamp"] + asset_names
-    sheet.append_row(header)
+    if sheet.col_count < len(header):
+        sheet.add_cols(len(header) - sheet.col_count)
+    sheet.update(values=[header], range_name="A1")
 else:
     # Add any new assets that appeared after the headers were created
-    for asset in asset_names:
-        if asset not in header:
-            header.append(asset)
-            sheet.update_cell(1, len(header), asset)
+    missing_assets = [asset for asset in asset_names if asset not in header]
+    if missing_assets:
+        header.extend(missing_assets)
+        # Make sure the sheet grid has enough columns before writing the headers
+        if sheet.col_count < len(header):
+            sheet.add_cols(len(header) - sheet.col_count)
+        sheet.update(values=[header], range_name="A1")
 
 row = [timestamp]
 for asset in header[1:]:
